@@ -26,6 +26,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
@@ -484,6 +485,12 @@ def main():
     args = parser.parse_args()
     if args.backend in ("r2", "both"):
         r2_config.check_cli(parser)
+
+    # A missing dependency would otherwise be caught as a per-query failure.
+    try:
+        import_module("duckdb")
+    except ImportError as exc:
+        parser.error(f"Couldn't load DuckDB ({exc}). Run 'python -m pip install duckdb'.")
 
     # Parse configs
     config_names = [c.strip().lower() for c in args.configs.split(",")]

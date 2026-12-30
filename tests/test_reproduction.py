@@ -30,6 +30,7 @@ class ReproductionTests(unittest.TestCase):
 
     def run_script(self, script, *args, settings=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("R2_")}
+        env["TMPDIR"] = str(self.work)
         env.update(settings or {})
         return subprocess.run(
             [sys.executable, "-E", "-S", "-B", self.repo / "scripts" / script, *args],
@@ -66,6 +67,12 @@ class ReproductionTests(unittest.TestCase):
                 result = self.run_script(script, "--help")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("usage:", result.stdout)
+
+    def test_wide_scan_requires_duckdb_before_starting(self):
+        result = self.run_script(WIDE, "--backend", "local")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("pip install duckdb", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_incomplete_settings_stop_before_a_run(self):
         names = ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET")
