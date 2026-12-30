@@ -15,20 +15,21 @@
 
 ## What this is
 
-A benchmark of analytical query performance across DuckDB (local SSD and Cloudflare R2), BigQuery and Athena on ~20GB of financial time-series Parquet data. It holds the runner scripts, the query set (Q01-Q57) and the published result CSVs. `README.md` has the results summary, dataset and run instructions.
+A benchmark of analytical query performance across DuckDB (local SSD and Cloudflare R2), BigQuery, Athena, and the hosted Ceta Research SQL API on ~20GB of financial time-series Parquet data. It holds the runner scripts, the query set (Q01-Q57) and the published result CSVs. `README.md` has the results summary, dataset and run instructions.
 
 ## Layout
 
 - `scripts/`: runners, query definitions, analysis scripts and table DDL. Scripts import each other by bare module name (`from queries import ...`).
 - `scripts/queries.py`: core queries Q01-Q42. `queries_platform.py` holds per-platform SQL overrides. `queries_wide_scan.py` holds Q43-Q57.
+- `scripts/run_ceta_api_benchmark.py`: Ceta Research hosted SQL API runner (stdlib only, Q01-Q57).
 - `scripts/run_cloud_benchmark.py`: BigQuery and Athena runner.
 - `scripts/run_duckdb_local_benchmark.py`, `run_duckdb_r2_benchmark.py`, `run_duckdb_wide_scan_benchmark.py`: DuckDB runners.
 - `scripts/run_wide_scan_benchmark.py`: wide scan runner for all platforms.
-- `scripts/analyze_all_results.py`, `consolidate_results.py`: turn result CSVs into summary JSON and Markdown tables.
+- `scripts/analyze_all_results.py`, `consolidate_results.py`: turn result CSVs into summary JSON and Markdown tables, sharing metrics helpers in `scripts/report_metrics.py`.
 - `scripts/result_files.py` defines the published inputs and report paths. `scripts/r2_config.py` checks the R2 settings for both DuckDB runners that use R2.
-- `tests/test_reproduction.py` checks the reports, cloud output paths and command line behavior offline.
+- `tests/test_reproduction.py` checks the reports, cloud output paths and command line behavior offline. `tests/test_ceta_api_benchmark.py` tests the Ceta Research API runner offline with mocked HTTP.
 - `scripts/setup_athena.sql`, `setup_bigquery.sql`: one-time table DDL, run by hand in each console.
-- `results/`: the 8 published result CSVs. Treat them as data, not code.
+- `results/`: the 10 published result CSVs. Treat them as data, not code.
 
 ## Setup from a fresh clone
 
@@ -45,6 +46,7 @@ python3.11 -m venv .venv
   - Athena: AWS credentials in the environment.
   - R2: `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`.
   - DuckDB local: a local copy of the Parquet data, passed with `--local-data-path`.
+  - Ceta Research API: `CR_API_KEY` (stdlib only, no extra packages needed).
 
 ## Tests and CI gates
 
@@ -52,6 +54,8 @@ This repository has no CI. Run the offline suite by hand from the repository roo
 
 ```bash
 .venv/bin/python -m py_compile scripts/*.py
+.venv/bin/python scripts/run_ceta_api_benchmark.py --help
+.venv/bin/python scripts/run_ceta_api_benchmark.py --suite all --dry-run
 .venv/bin/python scripts/run_cloud_benchmark.py --help
 .venv/bin/python scripts/run_duckdb_local_benchmark.py --help
 .venv/bin/python scripts/run_duckdb_r2_benchmark.py --help

@@ -826,25 +826,96 @@ ATHENA_OVERRIDES = {
     ),
 }
 
+CETA_API_OVERRIDES = {
+    "Q04": BIGQUERY_OVERRIDES["Q04"],
+    "Q22": BIGQUERY_OVERRIDES["Q22"],
+    "Q23": ATHENA_OVERRIDES["Q23"],
+    "Q24": BIGQUERY_OVERRIDES["Q24"],
+    "Q25": BIGQUERY_OVERRIDES["Q25"],
+    "Q26": BIGQUERY_OVERRIDES["Q26"],
+    "Q31": BenchmarkQuery(
+        id="Q31",
+        name="Value Screening",
+        description="Find undervalued stocks by multiple metrics (Ceta Research API)",
+        category="analytics",
+        sql_template="""
+            SELECT
+                p.symbol,
+                p.companyName,
+                p.sector,
+                p.marketCap,
+                r.priceToEarningsRatio,
+                r.priceToBookRatio,
+                r.enterpriseValueMultiple,
+                r.netProfitMargin,
+                r.debtToEquityRatio,
+                (1 / NULLIF(r.priceToEarningsRatio, 0) +
+                 1 / NULLIF(r.priceToBookRatio, 0) +
+                 r.netProfitMargin) as value_score
+            FROM {table_prefix}profile p
+            JOIN {table_prefix}financial_ratios r ON p.symbol = r.symbol
+            WHERE p.marketCap > 1000000000
+              AND r.priceToEarningsRatio > 0 AND r.priceToEarningsRatio < 20
+              AND r.priceToBookRatio > 0 AND r.priceToBookRatio < 3
+              AND r.netProfitMargin > 0.15
+              AND r.debtToEquityRatio < 1.5
+            ORDER BY value_score DESC
+            LIMIT 100
+        """
+    ),
+    "Q33": BenchmarkQuery(
+        id="Q33",
+        name="Quality Score",
+        description="Composite quality score from financial metrics (Ceta Research API)",
+        category="analytics",
+        sql_template="""
+            SELECT
+                p.symbol,
+                p.companyName,
+                p.sector,
+                r.netProfitMargin,
+                r.assetTurnover,
+                r.currentRatio,
+                r.debtToEquityRatio,
+                r.grossProfitMargin,
+                r.operatingProfitMargin,
+                (r.netProfitMargin * 0.3 +
+                 r.assetTurnover * 0.2 +
+                 LEAST(r.currentRatio / 2, 1) * 0.2 +
+                 (1 / NULLIF(1 + COALESCE(r.debtToEquityRatio, 0), 0)) * 0.1 +
+                 r.grossProfitMargin * 0.1 +
+                 r.operatingProfitMargin * 0.1) as quality_score
+            FROM {table_prefix}profile p
+            JOIN {table_prefix}financial_ratios r ON p.symbol = r.symbol
+            WHERE p.marketCap > 1000000000
+              AND r.netProfitMargin > 0
+              AND r.assetTurnover > 0
+            ORDER BY quality_score DESC
+            LIMIT 100
+        """
+    ),
+    "Q34": ATHENA_OVERRIDES["Q34"],
+    "Q35": ATHENA_OVERRIDES["Q35"],
+}
+
 
 def get_queries_for_platform(platform: str):
     """Get the appropriate query set for a platform."""
     queries = list(BASE_QUERIES)
 
     if platform in ["duckdb", "duckdb-s3"]:
-        # Use DuckDB-optimized versions
-        for i, q in enumerate(queries):
-            if q.id in DUCKDB_OVERRIDES:
-                queries[i] = DUCKDB_OVERRIDES[q.id]
+        overrides = DUCKDB_OVERRIDES
     elif platform in ["bigquery", "bigquery-cached"]:
-        # Use BigQuery-specific versions
-        for i, q in enumerate(queries):
-            if q.id in BIGQUERY_OVERRIDES:
-                queries[i] = BIGQUERY_OVERRIDES[q.id]
+        overrides = BIGQUERY_OVERRIDES
     elif platform == "athena":
-        # Use Athena-specific versions
-        for i, q in enumerate(queries):
-            if q.id in ATHENA_OVERRIDES:
-                queries[i] = ATHENA_OVERRIDES[q.id]
+        overrides = ATHENA_OVERRIDES
+    elif platform in ["ceta_api", "ceta"]:
+        overrides = CETA_API_OVERRIDES
+    else:
+        overrides = {}
+
+    for i, q in enumerate(queries):
+        if q.id in overrides:
+            queries[i] = overrides[q.id]
 
     return queries
