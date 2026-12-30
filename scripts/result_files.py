@@ -1,4 +1,4 @@
-"""Inputs and report locations shared by the two analysis scripts."""
+"""Paths for the analysis scripts and both cloud benchmark runners."""
 
 from pathlib import Path
 

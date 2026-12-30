@@ -24,7 +24,7 @@ class ReproductionTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.work = Path(temp.name)
+        self.work = Path(temp.name).resolve()
         self.repo = self.work / "benchmark"
         # Copy only the published CSVs, even if a reader has run new benchmarks.
         for folder, pattern in (("scripts", "*.py"), ("results", "*.csv")):

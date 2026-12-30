@@ -48,7 +48,7 @@ python3.11 -m venv .venv
 
 ## Tests and CI gates
 
-Run the offline suite from the repository root with `python3 -m unittest discover -s tests`. The following additional checks need no credentials.
+This repository has no CI. Run the offline suite by hand from the repository root with `python3 -m unittest discover -s tests`. The following additional checks need no credentials.
 
 ```bash
 .venv/bin/python -m py_compile scripts/*.py
