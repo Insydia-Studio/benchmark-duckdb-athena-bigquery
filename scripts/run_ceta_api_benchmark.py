@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import http.client
+import io
 import json
 import os
 import statistics
@@ -65,6 +67,8 @@ CSV_FIELDNAMES = [
     "queue_time_ms",
     "server_total_ms",
     "poll_count",
+    "rate_limit_retries",
+    "rate_limit_wait_ms",
     "bytes_scanned",
     "bytes_billed",
     "result_bytes",
@@ -97,11 +101,13 @@ class CetaBenchmarkResult:
     queue_time_ms: float = 0.0
     server_total_ms: float = 0.0
     poll_count: int = 0
+    rate_limit_retries: int = 0
+    rate_limit_wait_ms: float = 0.0
     bytes_scanned: int = 0
     bytes_billed: int = 0
     result_bytes: int = 0
     rows_returned: int = 0
-    calculated_cost: float = 0.0
+    calculated_cost: Optional[float] = None
     cost_status: str = ""
     result_format: str = DEFAULT_FORMAT
     error: str = ""
@@ -151,21 +157,63 @@ def compute_server_timings(task: dict) -> tuple[float, float, float]:
     return execution_ms, queue_ms, server_total_ms
 
 
-def validate_payload(data: bytes, result_format: str) -> Optional[int]:
-    """Verify downloaded bytes match expected format; return parsed row count if JSON."""
+def validate_payload(
+    data: bytes,
+    result_format: str,
+    expected_rows: Optional[int] = None,
+) -> Optional[int]:
+    """Verify downloaded bytes match expected format; return parsed row count for JSON/CSV."""
     if result_format == "parquet":
         if len(data) < 12 or data[:4] != b"PAR1" or data[-4:] != b"PAR1":
             raise CetaAPIError(
                 f"Corrupted parquet payload ({len(data)} bytes)"
             )
         return None
+
     if result_format == "json":
-        parsed = json.loads(data.decode("utf-8"))
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CetaAPIError(f"Malformed JSON payload: {exc}") from exc
         if not isinstance(parsed, list):
             raise CetaAPIError("Unexpected JSON result payload")
-        return len(parsed)
-    data.decode("utf-8")
-    return None
+        row_count = len(parsed)
+        if expected_rows is not None and expected_rows > 0 and row_count != expected_rows:
+            raise CetaAPIError(
+                f"Downloaded json row count ({row_count}) does not match task rowCount ({expected_rows})"
+            )
+        return row_count
+
+    if result_format == "csv":
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise CetaAPIError(f"Invalid UTF-8 CSV payload: {exc}") from exc
+        if not text.strip():
+            raise CetaAPIError("Empty CSV payload")
+        leading = text.lstrip().lower()
+        if leading.startswith(("<!doctype", "<html", "<head", "<body", "<?xml")):
+            raise CetaAPIError("Unexpected HTML/XML payload instead of CSV")
+        try:
+            rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+        except csv.Error as exc:
+            raise CetaAPIError(f"Malformed CSV payload: {exc}") from exc
+        if not rows or not rows[0] or any(not col.strip() for col in rows[0]):
+            raise CetaAPIError("CSV payload missing valid header")
+        header_len = len(rows[0])
+        for line_num, row in enumerate(rows[1:], start=2):
+            if len(row) != header_len:
+                raise CetaAPIError(
+                    f"Malformed CSV row {line_num}: expected {header_len} columns, got {len(row)}"
+                )
+        row_count = len(rows) - 1
+        if expected_rows is not None and expected_rows > 0 and row_count != expected_rows:
+            raise CetaAPIError(
+                f"Downloaded csv row count ({row_count}) does not match task rowCount ({expected_rows})"
+            )
+        return row_count
+
+    raise CetaAPIError(f"Unsupported result format: {result_format}")
 
 
 def _retry_after_seconds(headers: dict, default: float) -> float:
@@ -299,10 +347,19 @@ class CetaAPIRunner:
 
         raise CetaAPIError("Submit failed after rate-limit retries")
 
-    def _poll_task(self, task_id: str) -> tuple[dict, int]:
+    def _sleep_rate_limit(self, headers: dict, default_wait: float) -> float:
+        """Sleep for HTTP 429 backoff and return the waited duration in ms."""
+        wait_sec = _retry_after_seconds(headers, default_wait)
+        t0 = self._clock()
+        self._sleep(wait_sec)
+        elapsed_ms = (self._clock() - t0) * 1000.0
+        return elapsed_ms if elapsed_ms > 0 else wait_sec * 1000.0
+
+    def _poll_task(self, task_id: str) -> tuple[dict, int, int, float]:
         deadline = self._clock() + self.timeout + 30.0
         polls = 0
         rate_retries = 0
+        rate_wait_ms = 0.0
         while self._clock() < deadline:
             self._sleep(self._poll_delay(polls))
             polls += 1
@@ -311,42 +368,56 @@ class CetaAPIRunner:
             )
             if status == 429 and rate_retries < self.max_rate_limit_retries:
                 rate_retries += 1
-                self._sleep(_retry_after_seconds(headers, 5.0 * rate_retries))
+                wait_ms = self._sleep_rate_limit(headers, 5.0 * rate_retries)
+                rate_wait_ms += wait_ms
+                deadline += wait_ms / 1000.0
                 continue
             if status != 200:
                 detail = task.get("error") or task.get("detail") or str(task)
                 raise CetaAPIError(f"Poll failed ({status}): {str(detail)[:300]}")
             if task.get("status") in TERMINAL_STATUSES:
-                return task, polls
-        return {"status": "poll_timeout", "error": "Polling timed out"}, polls
+                return task, polls, rate_retries, round(rate_wait_ms, 3)
+        return (
+            {"status": "poll_timeout", "error": "Polling timed out"},
+            polls,
+            rate_retries,
+            round(rate_wait_ms, 3),
+        )
 
-    def _download_artifact(self, artifact_id: str) -> bytes:
+    def _download_artifact(self, artifact_id: str) -> tuple[bytes, int, float]:
         filename = f"result.{self.result_format}"
         path = f"/data-explorer/artifacts/{artifact_id}/download/{filename}?response_type=url"
         max_attempts = 20
         rate_retries = 0
+        rate_wait_ms = 0.0
 
         for attempt in range(max_attempts):
             status, headers, data = self._api_json("GET", path)
             if status == 429 and rate_retries < self.max_rate_limit_retries:
                 rate_retries += 1
-                self._sleep(_retry_after_seconds(headers, 5.0 * rate_retries))
+                rate_wait_ms += self._sleep_rate_limit(headers, 5.0 * rate_retries)
                 continue
             if status != 200:
                 detail = data.get("error") or data.get("detail") or str(data)
                 raise CetaAPIError(f"Download metadata failed ({status}): {str(detail)[:300]}")
 
             if data.get("available") and data.get("url"):
-                file_status, _, raw = self._http(
+                file_status, file_headers, raw = self._http(
                     "GET",
                     data["url"],
                     {"User-Agent": USER_AGENT},
                     None,
                     timeout=self.timeout + 60,
                 )
+                if file_status == 429 and rate_retries < self.max_rate_limit_retries:
+                    rate_retries += 1
+                    rate_wait_ms += self._sleep_rate_limit(
+                        file_headers, 5.0 * rate_retries
+                    )
+                    continue
                 if file_status != 200:
                     raise CetaAPIError(f"Artifact fetch failed ({file_status})")
-                return raw
+                return raw, rate_retries, round(rate_wait_ms, 3)
 
             if data.get("available") is False and attempt < max_attempts - 1:
                 retry_after = float(data.get("retryAfter") or 1.0)
@@ -360,9 +431,21 @@ class CetaAPIRunner:
     def fetch_task(self, task_id: str) -> Optional[dict]:
         """Fetch current task status outside timed execution (for cost settlement)."""
         for attempt in range(3):
-            status, headers, task = self._api_json(
-                "GET", f"/data-explorer/tasks/{task_id}"
-            )
+            try:
+                status, headers, task = self._api_json(
+                    "GET", f"/data-explorer/tasks/{task_id}"
+                )
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+                CetaAPIError,
+            ):
+                if attempt < 2:
+                    self._sleep(2.0 * (attempt + 1))
+                    continue
+                return None
             if status == 200:
                 return task
             if status == 429 and attempt < 2:
@@ -382,9 +465,13 @@ class CetaAPIRunner:
         """Execute one query run end to end and return (result, task_id)."""
         task_id: Optional[str] = None
         start_time = self._clock()
+        rate_retries = 0
+        rate_wait_ms = 0.0
         try:
             start_time, task_id = self._submit_with_retry(sql)
-            task, polls = self._poll_task(task_id)
+            task, polls, poll_retries, poll_wait_ms = self._poll_task(task_id)
+            rate_retries += poll_retries
+            rate_wait_ms += poll_wait_ms
             complete_ms = (self._clock() - start_time) * 1000.0
             exec_ms, queue_ms, server_total_ms = compute_server_timings(task)
 
@@ -403,6 +490,8 @@ class CetaAPIRunner:
                         queue_time_ms=queue_ms,
                         server_total_ms=server_total_ms,
                         poll_count=polls,
+                        rate_limit_retries=rate_retries,
+                        rate_limit_wait_ms=round(rate_wait_ms, 3),
                         result_format=self.result_format,
                         error=err,
                     ),
@@ -414,12 +503,23 @@ class CetaAPIRunner:
                 raise CetaAPIError("Completed task missing artifactId")
 
             dl_start = self._clock()
-            raw = self._download_artifact(artifact_id)
-            parsed_rows = validate_payload(raw, self.result_format)
+            raw, dl_retries, dl_wait_ms = self._download_artifact(artifact_id)
+            rate_retries += dl_retries
+            rate_wait_ms += dl_wait_ms
+
+            raw_row_count = task.get("rowCount")
+            expected_rows = (
+                int(raw_row_count)
+                if raw_row_count is not None and int(raw_row_count) > 0
+                else None
+            )
+            parsed_rows = validate_payload(
+                raw, self.result_format, expected_rows=expected_rows
+            )
             download_ms = (self._clock() - dl_start) * 1000.0
             total_ms = (self._clock() - start_time) * 1000.0
 
-            row_count = int(task.get("rowCount") or 0)
+            row_count = int(raw_row_count or 0)
             if row_count == 0 and parsed_rows is not None:
                 row_count = parsed_rows
 
@@ -440,9 +540,11 @@ class CetaAPIRunner:
                     queue_time_ms=queue_ms,
                     server_total_ms=server_total_ms,
                     poll_count=polls,
+                    rate_limit_retries=rate_retries,
+                    rate_limit_wait_ms=round(rate_wait_ms, 3),
                     result_bytes=len(raw),
                     rows_returned=row_count,
-                    calculated_cost=float(cost_val) if cost_val is not None else 0.0,
+                    calculated_cost=float(cost_val) if cost_val is not None else None,
                     cost_status=cost_status,
                     result_format=self.result_format,
                 ),
@@ -458,6 +560,8 @@ class CetaAPIRunner:
                     run_number=run_number,
                     is_cold_start=is_cold_start,
                     latency_ms=round(elapsed_ms, 3),
+                    rate_limit_retries=rate_retries,
+                    rate_limit_wait_ms=round(rate_wait_ms, 3),
                     result_format=self.result_format,
                     error=str(exc),
                 ),
@@ -476,7 +580,16 @@ def settle_pending_costs(
     for result, task_id in pending:
         if result.error or result.cost_status == "settled":
             continue
-        task = runner.fetch_task(task_id)
+        try:
+            task = runner.fetch_task(task_id)
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            CetaAPIError,
+        ):
+            task = None
         if task:
             cost_val = task.get("cost")
             status = str(task.get("costStatus") or "")
@@ -491,6 +604,16 @@ def settle_pending_costs(
     return remaining
 
 
+def parse_query_filter(raw: Optional[str]) -> Optional[list[str]]:
+    """Parse --queries; return None when omitted, raise ValueError if blank."""
+    if raw is None:
+        return None
+    parsed = [q.strip().upper() for q in raw.split(",") if q.strip()]
+    if not parsed:
+        raise ValueError("--queries cannot be empty")
+    return list(dict.fromkeys(parsed))
+
+
 def get_suite_queries(suite: str, query_ids: Optional[list[str]] = None) -> list:
     """Return BenchmarkQuery objects for core (Q01-Q42) or wide_scan (Q43-Q57)."""
     if suite == "core":
@@ -500,10 +623,27 @@ def get_suite_queries(suite: str, query_ids: Optional[list[str]] = None) -> list
     else:
         raise ValueError(f"Unknown suite: {suite}")
 
-    if query_ids:
+    if query_ids is not None:
+        if not query_ids:
+            raise ValueError("query_ids cannot be empty")
         wanted = set(query_ids)
         queries = [q for q in queries if q.id in wanted]
     return queries
+
+
+def select_suite_queries(
+    suites: list[str], query_ids: Optional[list[str]] = None
+) -> list[tuple[str, list]]:
+    """Select queries across suites, rejecting unknown IDs before execution."""
+    per_suite = [(suite, get_suite_queries(suite, query_ids)) for suite in suites]
+    if query_ids is not None:
+        matched = {q.id for _, qs in per_suite for q in qs}
+        unknown = [qid for qid in dict.fromkeys(query_ids) if qid not in matched]
+        if unknown:
+            raise ValueError(
+                f"Unknown query ID(s) for suite(s) {', '.join(suites)}: {', '.join(unknown)}"
+            )
+    return [(suite, qs) for suite, qs in per_suite if qs]
 
 
 def write_results_csv(results: list[CetaBenchmarkResult], csv_path: Path) -> Path:
@@ -520,14 +660,23 @@ def write_results_csv(results: list[CetaBenchmarkResult], csv_path: Path) -> Pat
 def print_suite_summary(suite: str, results: list[CetaBenchmarkResult]) -> None:
     """Print concise summary statistics for a completed suite."""
     valid = [r for r in results if not r.error]
-    warm = [r for r in valid if not r.is_cold_start]
-    cold = [r for r in valid if r.is_cold_start]
+    unthrottled = [
+        r for r in valid if r.rate_limit_retries == 0 and r.rate_limit_wait_ms == 0
+    ]
+    throttled_count = len(valid) - len(unthrottled)
+    warm = [r for r in unthrottled if not r.is_cold_start]
+    cold = [r for r in unthrottled if r.is_cold_start]
     errors = [r for r in results if r.error]
 
     print(f"\n{'=' * 70}")
     print(f"CETA RESEARCH API SUMMARY ({suite})")
     print(f"{'=' * 70}")
     print(f"  Completed runs: {len(valid)}/{len(results)} (errors: {len(errors)})")
+    if throttled_count:
+        print(
+            f"  Throttled runs: {throttled_count} "
+            "(post-submission HTTP 429; excluded from latency summary)"
+        )
     if warm:
         warm_e2e = [r.latency_ms for r in warm]
         warm_exec = [r.execution_time_ms for r in warm]
@@ -550,13 +699,21 @@ def print_suite_summary(suite: str, results: list[CetaBenchmarkResult]) -> None:
             f"  Cold E2E latency:  median {statistics.median(cold_e2e):.1f} ms | "
             f"mean {statistics.mean(cold_e2e):.1f} ms"
         )
-    settled = [r for r in valid if r.cost_status == "settled"]
+    settled = [
+        r for r in valid if r.cost_status == "settled" and r.calculated_cost is not None
+    ]
+    unsettled_count = len(valid) - len(settled)
     if settled:
-        total_cost = sum(r.calculated_cost for r in settled)
+        total_cost = sum(r.calculated_cost for r in settled if r.calculated_cost is not None)
         avg_cost = total_cost / len(settled)
         print(
             f"  Settled cost:      ${total_cost:.4f} total "
-            f"(${avg_cost:.6f}/query across {len(settled)} runs)"
+            f"(${avg_cost:.6f}/query across {len(settled)} settled runs)"
+        )
+    if unsettled_count:
+        print(
+            f"  Unsettled costs:   {unsettled_count}/{len(valid)} runs pending settlement "
+            "(excluded from cost averages)"
         )
 
 
@@ -607,13 +764,21 @@ def run_suite(
             if res.error:
                 print(f"ERROR: {res.error[:80]}")
             else:
+                throttle_note = (
+                    f" [429 retries={res.rate_limit_retries}, wait={res.rate_limit_wait_ms:.0f}ms]"
+                    if res.rate_limit_retries
+                    else ""
+                )
                 print(
                     f"e2e={res.latency_ms:.0f}ms "
                     f"(exec={res.execution_time_ms:.0f}ms, dl={res.download_ms:.0f}ms) | "
-                    f"rows={res.rows_returned} | bytes={res.result_bytes}"
+                    f"rows={res.rows_returned} | bytes={res.result_bytes}{throttle_note}"
                 )
                 if task_id and res.cost_status != "settled":
                     query_pending.append((res, task_id))
+
+        # Checkpoint completed measurements before settlement network calls.
+        write_results_csv(results, csv_path)
 
         if query_pending:
             runner._sleep(max(1.5, pause_seconds))
@@ -621,15 +786,18 @@ def run_suite(
                 runner, query_pending, sleep_fn=runner._sleep, pause_seconds=0.4
             )
             pending_costs.extend(still_pending)
-
-        write_results_csv(results, csv_path)
+            write_results_csv(results, csv_path)
 
     if pending_costs:
         runner._sleep(3.0)
-        settle_pending_costs(
+        unresolved = settle_pending_costs(
             runner, pending_costs, sleep_fn=runner._sleep, pause_seconds=0.5
         )
         write_results_csv(results, csv_path)
+        if unresolved:
+            print(
+                f"\nWarning: {len(unresolved)} run(s) remained unsettled after final cost settlement pass."
+            )
 
     print_suite_summary(suite, results)
     print(f"\nSaved: {csv_path}")
@@ -729,16 +897,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    query_ids = (
-        [q.strip().upper() for q in args.queries.split(",") if q.strip()]
-        if args.queries
-        else None
-    )
     suites = ["core", "wide_scan"] if args.suite == "all" else [args.suite]
+    try:
+        query_ids = parse_query_filter(args.queries)
+        selected_suites = select_suite_queries(suites, query_ids)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.dry_run:
-        for suite in suites:
-            queries = get_suite_queries(suite, query_ids)
+        for suite, queries in selected_suites:
             print(f"Suite: {suite} ({len(queries)} queries)")
             for q in queries:
                 print(f"  {q.id} [{q.category}]: {q.name}")
@@ -759,11 +926,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         poll_interval=args.poll_interval,
     )
 
-    for suite in suites:
-        queries = get_suite_queries(suite, query_ids)
-        if not queries:
-            print(f"No matching queries in suite '{suite}'.")
-            continue
+    for suite, queries in selected_suites:
         run_suite(
             runner=runner,
             suite=suite,

@@ -30,9 +30,9 @@ On 2026-12-30 UTC (`16:12:06Z` to `16:48:43Z`), the full 57-query benchmark (Q01
 | Wide Scan (Q43-Q57) | 60 / 60 | 9,537 ms | 9,192 ms | 8,584 ms | 72 ms + 337 ms | $0.0234 |
 | Combined (Q01-Q57) | 224 / 228 | 4,806 ms | 4,249 ms | 3,332 ms | 67 ms + 283 ms | $0.0152 |
 
-Every timing figure in the Results Summary uses full wall-clock end-to-end HTTP round-trip latency (`POST /data-explorer/execute`, adaptive task status polling, presigned R2 URL fetch, and full Parquet download validation). The CSV files also record `complete_latency_ms` (submit until `status=completed`, closest to Athena and BigQuery job wait) and server-reported `execution_time_ms`, `queue_time_ms`, and settled USD `calculated_cost`.
+The Ceta Research API figures in Results Summary measure full wall-clock end-to-end HTTP round-trip latency (`POST /data-explorer/execute`, adaptive task status polling, presigned R2 URL fetch, and complete Parquet download validation). The baseline platforms measure narrower timing boundaries: DuckDB Local and DuckDB + R2 record DuckDB profiling latency (falling back to wall time), Athena stops its clock when query execution succeeds before fetching rows, and BigQuery stops before row materialization on core queries (Q01-Q42) while materializing rows before stopping on wide scans (Q43-Q57). The Ceta Research API CSVs also record `complete_latency_ms` (submit until `status=completed`, closest to Athena and BigQuery core job wait), `download_ms`, server-reported `execution_time_ms` and `queue_time_ms`, and settled USD `calculated_cost`.
 
-Row counts matched the January 2026 DuckDB Local and BigQuery runs on every `LIMIT`-bounded query. Open-ended `dateEpoch >= ...` queries returned more rows (for example, Q01 returned 1,757 rows vs 1,521 in January 2026, and Q17's self-join grew from 5.30M to 11.25M rows) because the live Ceta Research dataset includes 11 additional months of 2026 market data.
+Row counts matched the January 2026 DuckDB Local and BigQuery runs on every successful comparable query that reached its outer `LIMIT`. Queries whose outputs stayed below their cap or had no outer `LIMIT` returned more rows because the live Ceta Research dataset includes 11 additional months of 2026 market data (for example, `Q52` with `LIMIT 10000` grew from 1,932 rows on DuckDB Local and 1,920 on BigQuery to 2,299; `Q01` returned 1,757 rows vs 1,521 in January 2026; `Q17`'s self-join grew from 5.30M to 11.25M rows).
 
 ## Reproduce the results
 
@@ -46,7 +46,7 @@ python3 scripts/consolidate_results.py
 The scripts print Markdown tables and save two JSON reports in `scripts/content/`. Rerunning them replaces the reports and leaves the CSVs untouched.
 
 - `analysis_summary.json` covers Q01 to Q42. The comparison uses DuckDB's `small` configuration and the cloud and hosted API defaults.
-- `consolidated_summary.json` contains the figures behind [Results Summary](#results-summary). On a fresh clone, the last table printed by `consolidate_results.py` reproduces it. DuckDB pools all four recorded configurations for Q01 to Q42. BigQuery, Athena, and Ceta Research API also include successful wide scans. The two DuckDB wide scan files are separate from this comparison.
+- `consolidated_summary.json` contains the figures behind [Results Summary](#results-summary) and [Hosted API Timing Breakdown](#hosted-api-timing-breakdown-ceta-research-api). On a fresh clone, `consolidate_results.py` prints both tables, with Results Summary as its last table. DuckDB pools all four recorded configurations for Q01 to Q42. BigQuery, Athena, and Ceta Research API also include successful wide scans. The two DuckDB wide scan files are separate from this comparison.
 
 The cloud and hosted API runners save new files in `results/` by default. For each cloud or hosted platform, consolidation uses the most recently modified wide scan CSV across `results/` and the older `scripts/results/` folder. New wide scans can change the last table. Both reports always use the published core filenames.
 
@@ -121,6 +121,7 @@ benchmark-duckdb-athena-bigquery/
 │   ├── run_wide_scan_benchmark.py    # Wide scan benchmark runner
 │   ├── analyze_all_results.py        # Result analysis script
 │   ├── consolidate_results.py        # Combine all results
+│   ├── report_metrics.py             # Shared cost, slot-ms, and hosted timing helpers
 │   ├── result_files.py               # Published inputs and report paths
 │   ├── setup_athena.sql              # Athena table DDL
 │   └── setup_bigquery.sql            # BigQuery table DDL

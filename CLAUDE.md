@@ -25,7 +25,7 @@ A benchmark of analytical query performance across DuckDB (local SSD and Cloudfl
 - `scripts/run_cloud_benchmark.py`: BigQuery and Athena runner.
 - `scripts/run_duckdb_local_benchmark.py`, `run_duckdb_r2_benchmark.py`, `run_duckdb_wide_scan_benchmark.py`: DuckDB runners.
 - `scripts/run_wide_scan_benchmark.py`: wide scan runner for all platforms.
-- `scripts/analyze_all_results.py`, `consolidate_results.py`: turn result CSVs into summary JSON and Markdown tables.
+- `scripts/analyze_all_results.py`, `consolidate_results.py`: turn result CSVs into summary JSON and Markdown tables, sharing metrics helpers in `scripts/report_metrics.py`.
 - `scripts/result_files.py` defines the published inputs and report paths. `scripts/r2_config.py` checks the R2 settings for both DuckDB runners that use R2.
 - `tests/test_reproduction.py` checks the reports, cloud output paths and command line behavior offline. `tests/test_ceta_api_benchmark.py` tests the Ceta Research API runner offline with mocked HTTP.
 - `scripts/setup_athena.sql`, `setup_bigquery.sql`: one-time table DDL, run by hand in each console.

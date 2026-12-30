@@ -20,6 +20,14 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Optional
 
+from report_metrics import (
+    ELAPSED_EXEC_PLATFORMS,
+    format_hosted_timing_table,
+    is_throttled_row,
+    parse_optional_float,
+    summarize_hosted_timing,
+    summarize_platform_costs,
+)
 from result_files import FILES, OUTPUT_DIR, PLATFORM_NAMES
 
 # Query category display
@@ -44,11 +52,18 @@ class QueryResult:
     run_number: int
     is_cold_start: bool
     latency_ms: float
+    complete_latency_ms: Optional[float] = None
+    download_ms: Optional[float] = None
     execution_time_ms: float = 0.0
+    queue_time_ms: Optional[float] = None
+    slot_ms: float = 0.0
+    rate_limit_retries: int = 0
+    rate_limit_wait_ms: float = 0.0
     cpu_time_ms: float = 0.0
     bytes_scanned: int = 0
     bytes_billed: int = 0
-    calculated_cost: float = 0.0
+    calculated_cost: Optional[float] = None
+    cost_status: str = ""
     rows_scanned: int = 0
     rows_returned: int = 0
     error: str = ""
@@ -71,30 +86,44 @@ def load_duckdb_results(path: Path, platform: str) -> list[QueryResult]:
                 cpu_time_ms=float(row.get("cpu_time_ms", 0) or 0),
                 rows_scanned=int(row.get("rows_scanned", 0) or 0),
                 rows_returned=int(row.get("rows_returned", 0) or 0),
-                calculated_cost=float(row.get("calculated_cost", 0) or 0),
+                calculated_cost=parse_optional_float(row.get("calculated_cost")),
                 error=row.get("error", ""),
             ))
     return results
 
 
 def load_cloud_results(path: Path) -> list[QueryResult]:
-    """Load cloud platform results (BigQuery or Athena)."""
+    """Load cloud or hosted API platform results (BigQuery, Athena, or Ceta Research API)."""
     results = []
     with open(path, "r") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            platform = row["platform"]
+            exec_ms = float(row.get("execution_time_ms", 0) or 0)
+            slot_ms = float(
+                row.get("slot_ms", 0)
+                or (exec_ms if platform == "bigquery" else 0)
+                or 0
+            )
             results.append(QueryResult(
-                platform=row["platform"],
+                platform=platform,
                 query_id=row["query_id"],
                 query_category=row["query_category"],
                 config="default",  # Cloud platforms have single config
                 run_number=int(row["run_number"]),
                 is_cold_start=row["is_cold_start"] == "True",
                 latency_ms=float(row["latency_ms"]),
-                execution_time_ms=float(row.get("execution_time_ms", 0) or 0),
+                complete_latency_ms=parse_optional_float(row.get("complete_latency_ms")),
+                download_ms=parse_optional_float(row.get("download_ms")),
+                execution_time_ms=exec_ms,
+                queue_time_ms=parse_optional_float(row.get("queue_time_ms")),
+                slot_ms=slot_ms,
+                rate_limit_retries=int(row.get("rate_limit_retries", 0) or 0),
+                rate_limit_wait_ms=float(row.get("rate_limit_wait_ms", 0) or 0),
                 bytes_scanned=int(row.get("bytes_scanned", 0) or 0),
                 bytes_billed=int(row.get("bytes_billed", 0) or 0),
-                calculated_cost=float(row.get("calculated_cost", 0) or 0),
+                calculated_cost=parse_optional_float(row.get("calculated_cost")),
+                cost_status=(row.get("cost_status") or "").strip(),
                 rows_returned=int(row.get("rows_returned", 0) or 0),
                 error=row.get("error", ""),
             ))
@@ -165,9 +194,13 @@ def analyze_by_platform(results: dict[str, list[QueryResult]]) -> dict:
             baseline_results = valid_results
             max_results = []
 
+        # Exclude post-submission HTTP 429 throttled samples from latency stats.
+        timing_results = [r for r in baseline_results if not is_throttled_row(r)]
+        throttled_runs = len(baseline_results) - len(timing_results)
+
         # Warm queries (exclude cold start)
-        warm_results = [r for r in baseline_results if not r.is_cold_start]
-        cold_results = [r for r in baseline_results if r.is_cold_start]
+        warm_results = [r for r in timing_results if not r.is_cold_start]
+        cold_results = [r for r in timing_results if r.is_cold_start]
 
         # Calculate warm latency stats
         warm_latencies = [r.latency_ms for r in warm_results]
@@ -176,6 +209,7 @@ def analyze_by_platform(results: dict[str, list[QueryResult]]) -> dict:
         analysis[platform] = {
             "name": PLATFORM_NAMES.get(platform, platform),
             "total_queries": len(baseline_results),
+            "throttled_runs": throttled_runs,
             "warm_stats": calculate_stats(warm_latencies),
             "cold_stats": calculate_stats(cold_latencies),
             "cold_start_overhead_pct": 0,
@@ -197,10 +231,39 @@ def analyze_by_platform(results: dict[str, list[QueryResult]]) -> dict:
                 [r.latency_ms for r in max_warm]
             )
 
-        # Add server-side execution stats when available (hosted/cloud APIs)
-        warm_exec = [r.execution_time_ms for r in warm_results if r.execution_time_ms > 0]
-        if warm_exec:
-            analysis[platform]["warm_exec_stats"] = calculate_stats(warm_exec)
+        # Elapsed server execution stats (Athena / Ceta API) vs BigQuery slot-ms
+        if platform in ELAPSED_EXEC_PLATFORMS:
+            warm_exec = [r.execution_time_ms for r in warm_results if r.execution_time_ms > 0]
+            if warm_exec:
+                analysis[platform]["warm_exec_stats"] = calculate_stats(warm_exec)
+        elif platform == "bigquery":
+            warm_slot = [r.slot_ms for r in warm_results if r.slot_ms > 0]
+            if warm_slot:
+                analysis[platform]["warm_slot_ms_stats"] = calculate_stats(warm_slot)
+
+        # Hosted API timing breakdown components
+        if platform == "ceta_api":
+            warm_complete = [
+                r.complete_latency_ms
+                for r in warm_results
+                if r.complete_latency_ms is not None and r.complete_latency_ms > 0
+            ]
+            warm_queue = [
+                r.queue_time_ms
+                for r in warm_results
+                if r.queue_time_ms is not None
+            ]
+            warm_download = [
+                r.download_ms
+                for r in warm_results
+                if r.download_ms is not None and r.download_ms > 0
+            ]
+            if warm_complete:
+                analysis[platform]["warm_complete_stats"] = calculate_stats(warm_complete)
+            if warm_queue:
+                analysis[platform]["warm_queue_stats"] = calculate_stats(warm_queue)
+            if warm_download:
+                analysis[platform]["warm_download_stats"] = calculate_stats(warm_download)
 
     return analysis
 
@@ -229,6 +292,7 @@ def analyze_by_category(results: dict[str, list[QueryResult]]) -> dict:
                     if r.query_category == category
                     and not r.is_cold_start
                     and not r.error
+                    and not is_throttled_row(r)
                     and r.config == "small"
                 ]
             else:
@@ -237,6 +301,7 @@ def analyze_by_category(results: dict[str, list[QueryResult]]) -> dict:
                     if r.query_category == category
                     and not r.is_cold_start
                     and not r.error
+                    and not is_throttled_row(r)
                 ]
 
             if cat_results:
@@ -256,27 +321,33 @@ def analyze_cost(results: dict[str, list[QueryResult]]) -> dict:
     for platform, platform_results in results.items():
         # Filter valid results
         if platform in ["duckdb_local", "duckdb_r2"]:
-            valid = [r for r in platform_results if not r.error and r.config == "small"]
+            valid = [
+                r for r in platform_results
+                if not r.error and not is_throttled_row(r) and r.config == "small"
+            ]
         else:
-            valid = [r for r in platform_results if not r.error]
+            valid = [
+                r for r in platform_results
+                if not r.error and not is_throttled_row(r)
+            ]
 
         if not valid:
             continue
 
-        # Calculate total and per-query costs
-        total_cost = sum(r.calculated_cost for r in valid)
-        query_count = len(set(r.query_id for r in valid))
+        # Calculate total and per-query costs (settled rows only for Ceta API)
+        cost_info = summarize_platform_costs(platform, valid)
+        cost_rows = cost_info["cost_rows"]
 
         # Get unique queries for per-query cost
         query_costs = {}
-        for r in valid:
+        for r in cost_rows:
             if r.query_id not in query_costs:
                 query_costs[r.query_id] = []
-            query_costs[r.query_id].append(r.calculated_cost)
+            query_costs[r.query_id].append(r.calculated_cost or 0.0)
 
         avg_query_costs = {
-            qid: round(statistics.mean(costs), 6)
-            for qid, costs in query_costs.items()
+            qid: round(statistics.mean(vals), 6)
+            for qid, vals in query_costs.items()
         }
 
         # Calculate bytes scanned (for cloud platforms)
@@ -288,8 +359,10 @@ def analyze_cost(results: dict[str, list[QueryResult]]) -> dict:
 
         costs[platform] = {
             "name": PLATFORM_NAMES.get(platform, platform),
-            "total_cost": round(total_cost, 4),
-            "avg_cost_per_query": round(total_cost / len(valid), 6) if valid else 0,
+            "total_cost": cost_info["total_cost"],
+            "avg_cost_per_query": cost_info["avg_cost"],
+            "settled_cost_queries": cost_info["settled_cost_queries"],
+            "unsettled_cost_queries": cost_info["unsettled_cost_queries"],
             "total_data_scanned_gb": round(total_gb, 2),
             "query_costs": avg_query_costs,
         }
@@ -393,7 +466,9 @@ def generate_cost_table(cost_analysis: dict) -> str:
             model = "-"
 
         avg_cost = data["avg_cost_per_query"]
-        if avg_cost < 0.001:
+        if avg_cost is None:
+            cost_str = "pending"
+        elif avg_cost < 0.001:
             cost_str = f"${avg_cost:.6f}"
         else:
             cost_str = f"${avg_cost:.4f}"
@@ -412,9 +487,15 @@ def generate_cold_start_analysis(results: dict[str, list[QueryResult]]) -> dict:
 
     for platform, platform_results in results.items():
         if platform in ["duckdb_local", "duckdb_r2"]:
-            valid = [r for r in platform_results if not r.error and r.config == "small"]
+            valid = [
+                r for r in platform_results
+                if not r.error and not is_throttled_row(r) and r.config == "small"
+            ]
         else:
-            valid = [r for r in platform_results if not r.error]
+            valid = [
+                r for r in platform_results
+                if not r.error and not is_throttled_row(r)
+            ]
 
         # Group by query
         query_cold_warm = {}
@@ -471,6 +552,32 @@ def main():
     cold_start_analysis = generate_cold_start_analysis(results)
     best_per_category = find_best_platform_per_category(category_analysis)
 
+    # Hosted API Timing Breakdown (Core Q01-Q42)
+    hosted_core = summarize_hosted_timing(results.get("ceta_api", []))
+    hosted_table = (
+        format_hosted_timing_table([("Core (Q01-Q42)", hosted_core)])
+        if hosted_core
+        else ""
+    )
+
+    timed_platforms = [
+        (p, d) for p, d in platform_analysis.items() if d["warm_stats"]["count"] > 0
+    ]
+    fastest_platform = (
+        min(timed_platforms, key=lambda x: x[1]["warm_stats"]["median"])[0]
+        if timed_platforms
+        else None
+    )
+
+    priced_platforms = [
+        (p, d) for p, d in cost_analysis.items() if d["avg_cost_per_query"] is not None
+    ]
+    lowest_cost_platform = (
+        min(priced_platforms, key=lambda x: x[1]["avg_cost_per_query"])[0]
+        if priced_platforms
+        else None
+    )
+
     # Generate summary
     summary = {
         "platforms": platform_analysis,
@@ -478,24 +585,20 @@ def main():
         "costs": cost_analysis,
         "cold_starts": cold_start_analysis,
         "best_per_category": best_per_category,
+        "hosted_timing_breakdown": {"core": hosted_core} if hosted_core else {},
         "tables": {
             "platform_comparison": generate_comparison_table(platform_analysis),
             "category_comparison": generate_category_table(category_analysis),
             "cost_comparison": generate_cost_table(cost_analysis),
+            "hosted_timing_breakdown": hosted_table,
         },
         "key_findings": {
-            "fastest_overall": min(
-                platform_analysis.items(),
-                key=lambda x: x[1]["warm_stats"]["median"]
-            )[0],
+            "fastest_overall": fastest_platform,
             "lowest_cold_start_overhead": min(
                 platform_analysis.items(),
                 key=lambda x: x[1]["cold_start_overhead_pct"]
             )[0],
-            "lowest_cost": min(
-                cost_analysis.items(),
-                key=lambda x: x[1]["avg_cost_per_query"]
-            )[0],
+            "lowest_cost": lowest_cost_platform,
         }
     }
 
@@ -521,13 +624,34 @@ def main():
     print("COST COMPARISON")
     print("=" * 60)
     print(summary["tables"]["cost_comparison"])
+    for platform, data in cost_analysis.items():
+        if data["unsettled_cost_queries"]:
+            total_valid = data["settled_cost_queries"] + data["unsettled_cost_queries"]
+            print(
+                f"Note: {data['name']} has {data['unsettled_cost_queries']}/{total_valid} "
+                "successful runs pending cost settlement (excluded from cost averages)."
+            )
+    for platform, data in platform_analysis.items():
+        if data["throttled_runs"]:
+            print(
+                f"Note: {data['name']} excluded {data['throttled_runs']} "
+                "post-submission HTTP 429 throttled run(s) from latency stats."
+            )
+
+    if hosted_table:
+        print("\n" + "=" * 60)
+        print("HOSTED API TIMING BREAKDOWN (Ceta Research API - Core Q01-Q42)")
+        print("=" * 60)
+        print(hosted_table)
 
     print("\n" + "=" * 60)
     print("KEY FINDINGS")
     print("=" * 60)
-    print(f"Fastest Overall: {PLATFORM_NAMES[summary['key_findings']['fastest_overall']]}")
+    if fastest_platform:
+        print(f"Fastest Overall: {PLATFORM_NAMES[fastest_platform]}")
     print(f"Lowest Cold Start Overhead: {PLATFORM_NAMES[summary['key_findings']['lowest_cold_start_overhead']]}")
-    print(f"Lowest Cost: {PLATFORM_NAMES[summary['key_findings']['lowest_cost']]}")
+    if lowest_cost_platform:
+        print(f"Lowest Cost: {PLATFORM_NAMES[lowest_cost_platform]}")
 
     print("\nBest Platform by Category:")
     for cat, data in best_per_category.items():
