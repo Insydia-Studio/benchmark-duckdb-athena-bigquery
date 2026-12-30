@@ -20,24 +20,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Optional
 
-# File paths
-RESULTS_DIR = Path(__file__).parent / "results"
-OUTPUT_DIR = Path(__file__).parent / "content"
-
-FILES = {
-    "duckdb_local": RESULTS_DIR / "duckdb_local_benchmark_20260125_162021.csv",
-    "duckdb_r2": RESULTS_DIR / "duckdb_r2_benchmark_20260125_181354.csv",
-    "bigquery": RESULTS_DIR / "cloud_benchmark_20260125_205503.csv",
-    "athena": RESULTS_DIR / "athena_benchmark_20260126_complete.csv",
-}
-
-# Platform display names
-PLATFORM_NAMES = {
-    "duckdb_local": "DuckDB (Local SSD)",
-    "duckdb_r2": "DuckDB + R2",
-    "bigquery": "BigQuery",
-    "athena": "Athena",
-}
+from result_files import FILES, OUTPUT_DIR, PLATFORM_NAMES
 
 # Query category display
 CATEGORY_NAMES = {

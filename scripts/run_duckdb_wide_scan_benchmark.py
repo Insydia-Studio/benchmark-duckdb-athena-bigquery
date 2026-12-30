@@ -16,6 +16,8 @@ Usage:
     python3 run_duckdb_wide_scan_benchmark.py --backend both --configs small
 """
 
+from __future__ import annotations
+
 import argparse
 import csv
 import json
@@ -25,9 +27,12 @@ import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
-import duckdb
+import r2_config
+
+if TYPE_CHECKING:
+    import duckdb
 
 # Import wide scan queries
 from queries_wide_scan import get_queries, WIDE_SCAN_QUERIES
@@ -40,11 +45,6 @@ from queries_wide_scan import get_queries, WIDE_SCAN_QUERIES
 DEFAULT_LOCAL_DATA_PATH = "/opt/insydia/data"
 DATA_PREFIX = "data_source=fmp"
 
-# R2 configuration (from environment)
-R2_ENDPOINT = os.environ.get("R2_ENDPOINT", "")
-R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "")
-R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "")
-R2_BUCKET = os.environ.get("R2_BUCKET", "")
 R2_DATA_PREFIX = "data_source=fmp"
 
 # Cost calculation constants
@@ -116,7 +116,7 @@ def transform_sql_for_duckdb(sql_template: str, base_path: str, use_r2: bool = F
         placeholder = f"{{table_prefix}}{table_name}"
         if use_r2:
             # R2 path format
-            parquet_path = f"s3://{R2_BUCKET}/{R2_DATA_PREFIX}/{table_path}"
+            parquet_path = f"s3://{r2_config.BUCKET}/{R2_DATA_PREFIX}/{table_path}"
         else:
             # Local path format
             parquet_path = f"{base_path}/{DATA_PREFIX}/{table_path}"
@@ -171,6 +171,10 @@ def create_connection(
     use_r2: bool = False,
 ) -> duckdb.DuckDBPyConnection:
     """Create a DuckDB connection with optional R2 configuration."""
+    if use_r2:
+        r2_config.validate()
+    import duckdb
+
     conn = duckdb.connect(":memory:")
 
     # Resource limits
@@ -189,14 +193,11 @@ def create_connection(
 
     # R2/S3 configuration
     if use_r2:
-        if not all([R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET]):
-            raise ValueError("R2 settings not set. Set R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET")
-
         conn.execute("INSTALL httpfs")
         conn.execute("LOAD httpfs")
-        conn.execute(f"SET s3_endpoint = '{R2_ENDPOINT}'")
-        conn.execute(f"SET s3_access_key_id = '{R2_ACCESS_KEY_ID}'")
-        conn.execute(f"SET s3_secret_access_key = '{R2_SECRET_ACCESS_KEY}'")
+        conn.execute(f"SET s3_endpoint = '{r2_config.ENDPOINT}'")
+        conn.execute(f"SET s3_access_key_id = '{r2_config.ACCESS_KEY_ID}'")
+        conn.execute(f"SET s3_secret_access_key = '{r2_config.SECRET_ACCESS_KEY}'")
         conn.execute("SET s3_region = 'auto'")
         conn.execute("SET s3_url_style = 'path'")
 
@@ -481,6 +482,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("results"),
                         help="Output directory for results")
     args = parser.parse_args()
+    if args.backend in ("r2", "both"):
+        r2_config.check_cli(parser)
 
     # Parse configs
     config_names = [c.strip().lower() for c in args.configs.split(",")]
@@ -498,13 +501,6 @@ def main():
     print(f"Runs: {args.runs}")
     print(f"Cold start tracking: {args.track_cold_start}")
     print(f"Queries: Q43-Q57 ({len(WIDE_SCAN_QUERIES)} wide scan queries)")
-
-    if args.backend in ["r2", "both"]:
-        if not (R2_ENDPOINT and R2_BUCKET):
-            print("\nWarning: R2 settings not set. Set environment variables:")
-            print("  R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET")
-            if args.backend == "r2":
-                return
 
     # Run benchmark
     results = run_benchmark(

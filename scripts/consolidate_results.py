@@ -10,18 +10,9 @@ Combines:
 import csv
 import json
 import statistics
-from pathlib import Path
 
-RESULTS_DIR = Path(__file__).parent / "results"
-OUTPUT_DIR = Path(__file__).parent / "content"
+from result_files import FILES as ORIGINAL_FILES, OUTPUT_DIR, PLATFORM_NAMES, RESULTS_DIR
 
-# Original result files
-ORIGINAL_FILES = {
-    "duckdb_local": RESULTS_DIR / "duckdb_local_benchmark_20260125_162021.csv",
-    "duckdb_r2": RESULTS_DIR / "duckdb_r2_benchmark_20260125_181354.csv",
-    "bigquery": RESULTS_DIR / "cloud_benchmark_20260125_205503.csv",
-    "athena": RESULTS_DIR / "athena_benchmark_20260126_complete.csv",
-}
 
 # Wide scan result files (find the latest)
 def find_latest_wide_scan(platform):
@@ -30,13 +21,6 @@ def find_latest_wide_scan(platform):
     if files:
         return max(files, key=lambda f: f.stat().st_mtime)
     return None
-
-PLATFORM_NAMES = {
-    "duckdb_local": "DuckDB (Local SSD)",
-    "duckdb_r2": "DuckDB + R2",
-    "bigquery": "BigQuery",
-    "athena": "Athena",
-}
 
 
 def load_csv(path, platform_override=None):
@@ -88,6 +72,21 @@ def analyze_results(results):
     }
 
 
+def print_results_summary(combined):
+    """Reproduce the README, which reports provider charges only for cloud runs."""
+    print("\n| Platform | Avg Cost/Query | Warm Median | Data Scanned |")
+    print("|----------|----------------|-------------|--------------|")
+    for platform in ["athena", "duckdb_local", "bigquery", "duckdb_r2"]:
+        if platform not in combined:
+            continue
+        stats = combined[platform]
+        cost = scanned = "-"
+        if platform in ("athena", "bigquery"):
+            cost = f"${stats['avg_cost']:.4f}"
+            scanned = f"{stats['total_bytes_gb']:,.0f} GB"
+        print(f"| {PLATFORM_NAMES[platform]} | {cost} | {stats['warm_median']:,.0f} ms | {scanned} |")
+
+
 def main():
     print("=" * 60)
     print("CONSOLIDATED BENCHMARK ANALYSIS")
@@ -100,12 +99,8 @@ def main():
     print("\n--- Original Queries (Q01-Q42) ---")
     for platform, path in ORIGINAL_FILES.items():
         if path.exists():
-            if platform in ["duckdb_local", "duckdb_r2"]:
-                results = load_csv(path, platform)
-                # Filter to small config only
-                results = [r for r in results if "small" in str(r.get("config", "small"))]
-            else:
-                results = load_csv(path)
+            # The published summary pools every recorded DuckDB configuration.
+            results = load_csv(path, platform)
 
             all_results[f"{platform}_original"] = results
             stats = analyze_results(results)
@@ -147,7 +142,7 @@ def main():
             print(f"  Avg cost/query: ${stats['avg_cost']:.6f}")
             print(f"  Data scanned: {stats['total_bytes_gb']} GB")
 
-    # DuckDB (original only since we didn't run wide scan)
+    # The published comparison uses only Q01-Q42 for DuckDB.
     for platform in ["duckdb_local", "duckdb_r2"]:
         if f"{platform}_original" in summary:
             combined[platform] = summary[f"{platform}_original"]
@@ -169,6 +164,8 @@ def main():
         if platform in combined:
             s = combined[platform]
             print(f"| {PLATFORM_NAMES[platform]} | {s['total_queries']} | ${s['avg_cost']:.4f} | {s['warm_median']:.0f}ms |")
+
+    print_results_summary(combined)
 
     # Save consolidated summary
     OUTPUT_DIR.mkdir(exist_ok=True)
