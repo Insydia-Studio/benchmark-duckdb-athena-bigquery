@@ -11,6 +11,7 @@ FILES = {
     "duckdb_r2": RESULTS_DIR / "duckdb_r2_benchmark_20260125_181354.csv",
     "bigquery": RESULTS_DIR / "cloud_benchmark_20260125_205503.csv",
     "athena": RESULTS_DIR / "athena_benchmark_20260126_complete.csv",
+    "ceta_api": RESULTS_DIR / "ceta_api_benchmark_20261230_161206.csv",
 }
 
 PLATFORM_NAMES = {
@@ -18,4 +19,5 @@ PLATFORM_NAMES = {
     "duckdb_r2": "DuckDB + R2",
     "bigquery": "BigQuery",
     "athena": "Athena",
+    "ceta_api": "Ceta Research API",
 }

@@ -44,6 +44,7 @@ class QueryResult:
     run_number: int
     is_cold_start: bool
     latency_ms: float
+    execution_time_ms: float = 0.0
     cpu_time_ms: float = 0.0
     bytes_scanned: int = 0
     bytes_billed: int = 0
@@ -90,6 +91,7 @@ def load_cloud_results(path: Path) -> list[QueryResult]:
                 run_number=int(row["run_number"]),
                 is_cold_start=row["is_cold_start"] == "True",
                 latency_ms=float(row["latency_ms"]),
+                execution_time_ms=float(row.get("execution_time_ms", 0) or 0),
                 bytes_scanned=int(row.get("bytes_scanned", 0) or 0),
                 bytes_billed=int(row.get("bytes_billed", 0) or 0),
                 calculated_cost=float(row.get("calculated_cost", 0) or 0),
@@ -122,6 +124,11 @@ def load_all_results() -> dict[str, list[QueryResult]]:
     if FILES["athena"].exists():
         all_results["athena"] = load_cloud_results(FILES["athena"])
         print(f"Loaded {len(all_results['athena'])} Athena results")
+
+    # Ceta Research API
+    if FILES["ceta_api"].exists():
+        all_results["ceta_api"] = load_cloud_results(FILES["ceta_api"])
+        print(f"Loaded {len(all_results['ceta_api'])} Ceta Research API results")
 
     return all_results
 
@@ -189,6 +196,11 @@ def analyze_by_platform(results: dict[str, list[QueryResult]]) -> dict:
             analysis[platform]["max_config_warm_stats"] = calculate_stats(
                 [r.latency_ms for r in max_warm]
             )
+
+        # Add server-side execution stats when available (hosted/cloud APIs)
+        warm_exec = [r.execution_time_ms for r in warm_results if r.execution_time_ms > 0]
+        if warm_exec:
+            analysis[platform]["warm_exec_stats"] = calculate_stats(warm_exec)
 
     return analysis
 
@@ -339,7 +351,7 @@ def generate_comparison_table(platform_analysis: dict) -> str:
 
 def generate_category_table(category_analysis: dict) -> str:
     """Generate markdown table by query category."""
-    platforms = ["duckdb_local", "duckdb_r2", "bigquery", "athena"]
+    platforms = ["duckdb_local", "duckdb_r2", "ceta_api", "bigquery", "athena"]
 
     header = "| Category | " + " | ".join(PLATFORM_NAMES[p] for p in platforms) + " |"
     sep = "|----------|" + "|".join("-" * 15 for _ in platforms) + "|"
@@ -375,6 +387,8 @@ def generate_cost_table(cost_analysis: dict) -> str:
             model = "$5/TB billed"
         elif platform == "athena":
             model = "$5/TB scanned"
+        elif platform == "ceta_api":
+            model = "Hosted compute (settled API cost)"
         else:
             model = "-"
 

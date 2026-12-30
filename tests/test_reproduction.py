@@ -54,8 +54,15 @@ class ReproductionTests(unittest.TestCase):
         self.assertIn(report["tables"]["platform_comparison"], result.stdout)
         self.assertEqual(
             {p: stats["warm_stats"]["median"] for p, stats in report["platforms"].items()},
-            {"duckdb_local": 1725.52, "duckdb_r2": 1898.92, "bigquery": 2769.43, "athena": 3087.33},
+            {
+                "duckdb_local": 1725.52,
+                "duckdb_r2": 1898.92,
+                "bigquery": 2769.43,
+                "athena": 3087.33,
+                "ceta_api": 3835.45,
+            },
         )
+        self.assertEqual(report["platforms"]["ceta_api"]["warm_exec_stats"]["median"], 2877.31)
 
     def test_consolidated_table_matches_readme(self):
         result = self.run_script("consolidate_results.py")
@@ -65,8 +72,10 @@ class ReproductionTests(unittest.TestCase):
         report = self.report("consolidated_summary.json")
         self.assertEqual(
             {p: stats["total_queries"] for p, stats in report["combined"].items()},
-            {"duckdb_local": 672, "duckdb_r2": 672, "bigquery": 208, "athena": 212},
+            {"duckdb_local": 672, "duckdb_r2": 672, "bigquery": 208, "athena": 212, "ceta_api": 224},
         )
+        self.assertEqual(report["combined"]["ceta_api"]["warm_median"], 4806.0)
+        self.assertEqual(report["combined"]["ceta_api"]["warm_exec_median"], 3332.0)
 
     def test_cloud_runners_save_to_the_analysis_directory(self):
         published = next((self.repo / "results").glob("wide_scan_bigquery_*.csv"))

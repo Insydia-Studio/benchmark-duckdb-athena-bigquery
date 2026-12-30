@@ -36,6 +36,7 @@ def load_csv(path, platform_override=None):
                 "run_number": int(row.get("run_number", 0)),
                 "is_cold_start": row.get("is_cold_start", "False") == "True",
                 "latency_ms": float(row.get("latency_ms", 0) or 0),
+                "execution_time_ms": float(row.get("execution_time_ms", 0) or 0),
                 "bytes_scanned": int(row.get("bytes_scanned", 0) or 0),
                 "bytes_billed": int(row.get("bytes_billed", 0) or 0),
                 "calculated_cost": float(row.get("calculated_cost", 0) or 0),
@@ -56,6 +57,7 @@ def analyze_results(results):
         return None
 
     warm_latencies = [r["latency_ms"] for r in warm]
+    warm_exec = [r["execution_time_ms"] for r in warm if r["execution_time_ms"] > 0]
     cold_latencies = [r["latency_ms"] for r in cold]
     costs = [r["calculated_cost"] for r in valid]
     bytes_scanned = [r["bytes_scanned"] for r in valid if r["bytes_scanned"] > 0]
@@ -64,6 +66,7 @@ def analyze_results(results):
         "total_queries": len(valid),
         "warm_median": round(statistics.median(warm_latencies), 0),
         "warm_mean": round(statistics.mean(warm_latencies), 0),
+        "warm_exec_median": round(statistics.median(warm_exec), 0) if warm_exec else 0,
         "cold_median": round(statistics.median(cold_latencies), 0) if cold_latencies else 0,
         "total_cost": round(sum(costs), 4),
         "avg_cost": round(sum(costs) / len(valid), 6) if valid else 0,
@@ -72,10 +75,10 @@ def analyze_results(results):
 
 
 def print_results_summary(combined):
-    """Reproduce the README, which reports provider charges only for cloud runs."""
+    """Reproduce the README, which reports provider charges only for cloud/hosted runs."""
     print("\n| Platform | Avg Cost/Query | Warm Median | Data Scanned |")
     print("|----------|----------------|-------------|--------------|")
-    for platform in ["athena", "duckdb_local", "bigquery", "duckdb_r2"]:
+    for platform in ["athena", "duckdb_local", "bigquery", "duckdb_r2", "ceta_api"]:
         if platform not in combined:
             continue
         stats = combined[platform]
@@ -83,6 +86,8 @@ def print_results_summary(combined):
         if platform in ("athena", "bigquery"):
             cost = f"${stats['avg_cost']:.4f}"
             scanned = f"{stats['total_bytes_gb']:,.0f} GB"
+        elif platform == "ceta_api":
+            cost = f"${stats['avg_cost']:.4f}"
         print(f"| {PLATFORM_NAMES[platform]} | {cost} | {stats['warm_median']:,.0f} ms | {scanned} |")
 
 
@@ -110,7 +115,7 @@ def main():
 
     # Load wide scan results
     print("\n--- Wide Scan Queries (Q43-Q57) ---")
-    for platform in ["bigquery", "athena"]:
+    for platform in ["bigquery", "athena", "ceta_api"]:
         path = find_latest_wide_scan(platform)
         if path:
             results = load_csv(path)
@@ -127,7 +132,7 @@ def main():
     print("=" * 60)
 
     combined = {}
-    for platform in ["bigquery", "athena"]:
+    for platform in ["bigquery", "athena", "ceta_api"]:
         orig = all_results.get(f"{platform}_original", [])
         wide = all_results.get(f"{platform}_wide", [])
         all_data = orig + wide
@@ -159,7 +164,7 @@ def main():
     print("\n| Platform | Queries | Avg $/Query | Warm Median |")
     print("|----------|---------|-------------|-------------|")
 
-    for platform in ["duckdb_local", "duckdb_r2", "bigquery", "athena"]:
+    for platform in ["duckdb_local", "duckdb_r2", "ceta_api", "bigquery", "athena"]:
         if platform in combined:
             s = combined[platform]
             print(f"| {PLATFORM_NAMES[platform]} | {s['total_queries']} | ${s['avg_cost']:.4f} | {s['warm_median']:.0f}ms |")

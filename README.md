@@ -1,6 +1,6 @@
-# Cloud Data Platform Benchmark: DuckDB vs BigQuery vs Athena
+# Cloud Data Platform Benchmark: DuckDB vs BigQuery vs Athena vs Ceta Research API
 
-Benchmark comparing analytical query performance across DuckDB, BigQuery, and Athena on ~20GB of financial time-series data in Parquet format.
+Benchmark comparing analytical query performance across DuckDB (local SSD and Cloudflare R2), BigQuery, Athena, and the hosted Ceta Research SQL API on ~20GB of financial time-series data in Parquet format.
 
 ## Results Summary
 
@@ -10,17 +10,33 @@ Benchmark comparing analytical query performance across DuckDB, BigQuery, and At
 | DuckDB (Local SSD) | - | 505 ms | - |
 | BigQuery | $0.0282 | 2,775 ms | 1,140 GB |
 | DuckDB + R2 | - | 881 ms | - |
+| Ceta Research API | $0.0152 | 4,806 ms | - |
 
 **Key findings:**
-- DuckDB is 5-8x faster than cloud platforms
+- Self-hosted DuckDB is 5-8x faster than cloud platforms
 - BigQuery scans 4x more data than Athena (same $5/TB pricing)
 - Wide scans (SELECT *) eliminate cost differences between cloud platforms
-- DuckDB + remote storage has significant cold start overhead (~1,935%)
+- DuckDB + remote storage has large cold start overhead (~538% on the small configuration)
 - R2 offers 35% cheaper storage with zero egress fees
+- Ceta Research API runs 46% cheaper per query than BigQuery ($0.0152 vs $0.0282) with 2% cold start overhead and 15/15 passing wide scans, while adding ~900 ms of HTTP queueing, polling, and Parquet download overhead on top of server DuckDB execution
+
+## Hosted API Timing Breakdown (Ceta Research API)
+
+On 2026-12-30 UTC (`16:12:06Z` to `16:48:43Z`), the full 57-query benchmark (Q01-Q42 core and Q43-Q57 wide scan, 1 cold start plus 3 warm runs per query) was timed end to end against `https://api.cetaresearch.com/api/v1` using default hosted resources and native Parquet result downloads.
+
+| Suite | Successful Runs | Warm E2E Median | Warm Submit-to-Complete | Warm Server Exec | Warm Queue + Download | Avg Settled Cost |
+|-------|-----------------|-----------------|-------------------------|------------------|-----------------------|------------------|
+| Core (Q01-Q42) | 164 / 168 | 3,835 ms | 3,567 ms | 2,877 ms | 66 ms + 262 ms | $0.0122 |
+| Wide Scan (Q43-Q57) | 60 / 60 | 9,537 ms | 9,192 ms | 8,584 ms | 72 ms + 337 ms | $0.0234 |
+| Combined (Q01-Q57) | 224 / 228 | 4,806 ms | 4,249 ms | 3,332 ms | 67 ms + 283 ms | $0.0152 |
+
+Every timing figure in the Results Summary uses full wall-clock end-to-end HTTP round-trip latency (`POST /data-explorer/execute`, adaptive task status polling, presigned R2 URL fetch, and full Parquet download validation). The CSV files also record `complete_latency_ms` (submit until `status=completed`, closest to Athena and BigQuery job wait) and server-reported `execution_time_ms`, `queue_time_ms`, and settled USD `calculated_cost`.
+
+Row counts matched the January 2026 DuckDB Local and BigQuery runs on every `LIMIT`-bounded query. Open-ended `dateEpoch >= ...` queries returned more rows (for example, Q01 returned 1,757 rows vs 1,521 in January 2026, and Q17's self-join grew from 5.30M to 11.25M rows) because the live Ceta Research dataset includes 11 additional months of 2026 market data.
 
 ## Reproduce the results
 
-Run these commands from the repository root with Python 3.11. Both scripts use the standard library and read the published CSVs in `results/`. You don't need credentials, a copy of the Parquet data or a cloud account.
+Run these commands from the repository root with Python 3.11+. Both scripts use the standard library and read the published CSVs in `results/`. You don't need credentials, a copy of the Parquet data or a cloud account.
 
 ```bash
 python3 scripts/analyze_all_results.py
@@ -29,12 +45,12 @@ python3 scripts/consolidate_results.py
 
 The scripts print Markdown tables and save two JSON reports in `scripts/content/`. Rerunning them replaces the reports and leaves the CSVs untouched.
 
-- `analysis_summary.json` covers Q01 to Q42. The comparison uses DuckDB's `small` configuration and the cloud defaults.
-- `consolidated_summary.json` contains the figures behind [Results Summary](#results-summary). On a fresh clone, the last table printed by `consolidate_results.py` reproduces it. DuckDB pools all four recorded configurations for Q01 to Q42. BigQuery and Athena also include successful wide scans. The two DuckDB wide scan files are separate from this comparison.
+- `analysis_summary.json` covers Q01 to Q42. The comparison uses DuckDB's `small` configuration and the cloud and hosted API defaults.
+- `consolidated_summary.json` contains the figures behind [Results Summary](#results-summary). On a fresh clone, the last table printed by `consolidate_results.py` reproduces it. DuckDB pools all four recorded configurations for Q01 to Q42. BigQuery, Athena, and Ceta Research API also include successful wide scans. The two DuckDB wide scan files are separate from this comparison.
 
-The cloud runners save new files in `results/` by default. For each cloud platform, consolidation uses the most recently modified wide scan CSV across `results/` and the older `scripts/results/` folder. New wide scans can change the last table. Both reports always use the published core filenames.
+The cloud and hosted API runners save new files in `results/` by default. For each cloud or hosted platform, consolidation uses the most recently modified wide scan CSV across `results/` and the older `scripts/results/` folder. New wide scans can change the last table. Both reports always use the published core filenames.
 
-Warm medians exclude cold starts. Cloud cost per query and data scanned include cold starts. Both reports exclude failed runs.
+Warm medians exclude cold starts. Cloud and hosted API cost per query and data scanned include cold starts. Both reports exclude failed runs.
 
 Run the offline checks with `python3 -m unittest discover -s tests`.
 
@@ -90,11 +106,13 @@ benchmark-duckdb-athena-bigquery/
 ├── CLAUDE.md
 ├── README.md
 ├── tests/
+│   ├── test_ceta_api_benchmark.py    # Offline Ceta Research API runner tests
 │   └── test_reproduction.py          # Offline checks
 ├── scripts/
 │   ├── queries.py                    # Core query definitions (Q01-Q42)
 │   ├── queries_platform.py           # Platform-specific SQL overrides
 │   ├── queries_wide_scan.py          # Wide scan queries (Q43-Q57)
+│   ├── run_ceta_api_benchmark.py     # Ceta Research hosted SQL API runner
 │   ├── run_duckdb_local_benchmark.py # DuckDB local SSD runner
 │   ├── run_duckdb_r2_benchmark.py    # DuckDB + Cloudflare R2 runner
 │   ├── run_duckdb_wide_scan_benchmark.py  # DuckDB wide scans on local SSD or R2
@@ -111,8 +129,10 @@ benchmark-duckdb-athena-bigquery/
     ├── duckdb_r2_benchmark_20260125_181354.csv     # 672 runs
     ├── cloud_benchmark_20260125_205503.csv         # 168 BigQuery runs
     ├── athena_benchmark_20260126_complete.csv      # 168 Athena runs
+    ├── ceta_api_benchmark_20261230_161206.csv      # 164 successful runs of 168
     ├── wide_scan_bigquery_20260126_110850.csv      # 40 successful runs of 60
     ├── wide_scan_athena_20260126_111401.csv        # 44 successful runs of 60
+    ├── wide_scan_ceta_api_20261230_163653.csv      # 60 Ceta Research API runs
     ├── wide_scan_duckdb_local_20260127_013412.csv  # 240 runs
     └── wide_scan_duckdb_r2_20260127_141329.csv     # 150 runs
 ```
@@ -170,10 +190,26 @@ export AWS_DEFAULT_REGION=eu-west-1
 python scripts/run_cloud_benchmark.py --platform athena
 ```
 
+### Ceta Research API
+
+Uses only the Python standard library. You can run `--help` and `--dry-run` without credentials. Set `CR_API_KEY` before running live queries:
+
+```bash
+export CR_API_KEY=your_api_key
+
+# Run core (Q01-Q42) and wide scan (Q43-Q57) suites
+python3 scripts/run_ceta_api_benchmark.py --suite all --runs 3
+
+# Optional resource override for heavy multi-year window scans (e.g. Q35)
+python3 scripts/run_ceta_api_benchmark.py --queries Q35 --memory-mb 8192 --threads 4
+```
+
 ## Known Limitations
 
-- **BigQuery wide scan queries:** Some wide scan queries (Q43+) reference columns not present in the BigQuery schema (e.g., `changePercent`). These queries error on BigQuery but run successfully on Athena.
+- **BigQuery wide scan queries:** Some wide scan queries (Q43+) reference columns not present in the BigQuery schema (e.g., `changePercent`). These queries error on BigQuery but run on Athena.
 - **DuckDB + R2 cold start:** First query takes 20-30 seconds due to Parquet metadata fetching over the network.
+- **Ceta Research API default memory limit on Q35:** Under the API's default worker resource allocation, Q35 (50-day and 200-day rolling SMAs over all symbols since 2022) hits `MEMORY_LIMIT_EXCEEDED` on the live December 2026 dataset. Passing `--memory-mb 8192 --threads 4` completes Q35 in ~15.6 seconds (100 rows).
+- **Dataset growth between runs:** The DuckDB, BigQuery, and Athena numbers come from the January 2026 snapshot, while the Ceta Research API rerun ran on 2026-12-30 UTC against the continuously updated hosted tables (~11 additional months of 2026 EOD data).
 
 ## Storage Costs
 
@@ -191,4 +227,4 @@ MIT
 
 ---
 
-*Benchmark: January 2026*
+*Baseline benchmark: January 2026. Ceta Research API rerun: December 2026.*
