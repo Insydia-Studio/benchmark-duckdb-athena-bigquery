@@ -1,0 +1,33 @@
+name: Python checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Compile scripts and run tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the pull request revision
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Compile benchmark scripts
+        run: |
+          test -n "$(find scripts -type f -name '*.py' -print -quit)"
+          python -I -m compileall -q -f scripts
+      - name: Run unit tests when present
+        run: |
+          if [ -d tests ]; then
+            python -I -m unittest discover -s tests
+          fi
