@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from result_files import RESULTS_DIR
+
 # Optional imports
 try:
     import boto3
@@ -32,9 +34,6 @@ try:
 except ImportError:
     HAS_BIGQUERY = False
 
-
-# Configuration
-RESULTS_DIR = Path(__file__).parent / "results"
 
 # Athena configuration
 ATHENA_DATABASE = "ceta_benchmark"

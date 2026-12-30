@@ -11,16 +11,15 @@ import csv
 import json
 import statistics
 
-from result_files import FILES as ORIGINAL_FILES, OUTPUT_DIR, PLATFORM_NAMES, RESULTS_DIR
+from result_files import FILES as ORIGINAL_FILES, OUTPUT_DIR, PLATFORM_NAMES, RESULTS_DIR, SCRIPTS_DIR
 
 
-# Wide scan result files (find the latest)
 def find_latest_wide_scan(platform):
+    """Include older runner output from scripts/results when picking the latest run."""
     pattern = f"wide_scan_{platform}_*.csv"
-    files = list(RESULTS_DIR.glob(pattern))
-    if files:
-        return max(files, key=lambda f: f.stat().st_mtime)
-    return None
+    folders = (RESULTS_DIR, SCRIPTS_DIR / "results")
+    files = (path for folder in folders for path in folder.glob(pattern))
+    return max(files, key=lambda path: (path.stat().st_mtime_ns, path.name), default=None)
 
 
 def load_csv(path, platform_override=None):

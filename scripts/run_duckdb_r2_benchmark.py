@@ -544,7 +544,6 @@ def _parse_size_to_mb(size_str: str) -> int:
 
 def create_connection(threads: int, memory: str, disk: str, temp_dir: str):
     """Create DuckDB connection configured for R2 with profiling."""
-    r2_config.validate()
     import duckdb
 
     conn = duckdb.connect(":memory:")

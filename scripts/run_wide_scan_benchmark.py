@@ -25,15 +25,11 @@ import os
 import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
 # Import wide scan queries
 from queries_wide_scan import WIDE_SCAN_QUERIES, BIGQUERY_OVERRIDES, ATHENA_OVERRIDES
-
-# Configuration
-RESULTS_DIR = Path(__file__).parent / "results"
-RESULTS_DIR.mkdir(exist_ok=True)
+from result_files import RESULTS_DIR
 
 # Platform configs
 ATHENA_DATABASE = "ceta_benchmark"
@@ -324,6 +320,7 @@ def run_benchmark(platform: str, runs: int = 4, dry_run: bool = False):
 
 def save_results(results: list, platform: str):
     """Save results to CSV."""
+    RESULTS_DIR.mkdir(exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = RESULTS_DIR / f"wide_scan_{platform}_{timestamp}.csv"
 

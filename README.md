@@ -30,7 +30,9 @@ python3 scripts/consolidate_results.py
 The scripts print Markdown tables and save two JSON reports in `scripts/content/`. Rerunning them replaces the reports and leaves the CSVs untouched.
 
 - `analysis_summary.json` covers Q01 to Q42. The comparison uses DuckDB's `small` configuration and the cloud defaults.
-- `consolidated_summary.json` contains the figures behind [Results Summary](#results-summary). The last table printed by `consolidate_results.py` reproduces it. DuckDB pools all four recorded configurations for Q01 to Q42. BigQuery and Athena also include successful wide scans from the newest file for each platform. The two DuckDB wide scan files are separate from this comparison.
+- `consolidated_summary.json` contains the figures behind [Results Summary](#results-summary). On a fresh clone, the last table printed by `consolidate_results.py` reproduces it. DuckDB pools all four recorded configurations for Q01 to Q42. BigQuery and Athena also include successful wide scans. The two DuckDB wide scan files are separate from this comparison.
+
+The cloud runners save new files in `results/` by default. For each cloud platform, consolidation uses the most recently modified wide scan CSV across `results/` and the older `scripts/results/` folder. New wide scans can change the last table. Both reports always use the published core filenames.
 
 Warm medians exclude cold starts. Cloud cost per query and data scanned include cold starts. Both reports exclude failed runs.
 

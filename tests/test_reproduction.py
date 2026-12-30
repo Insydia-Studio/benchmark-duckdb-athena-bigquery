@@ -8,11 +8,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+README = (ROOT / "README.md").read_text()
 R2 = "run_duckdb_r2_benchmark.py"
 WIDE = "run_duckdb_wide_scan_benchmark.py"
+R2_SETTINGS = dict.fromkeys(
+    ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"), "placeholder"
+)
 
 
 class ReproductionTests(unittest.TestCase):
@@ -21,11 +26,13 @@ class ReproductionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
         self.repo = self.work / "benchmark"
-        # Don't pick up ignored reports or scripts/results from a previous run.
+        # Copy only the published CSVs, even if a reader has run new benchmarks.
         for folder, pattern in (("scripts", "*.py"), ("results", "*.csv")):
             dest = self.repo / folder
             dest.mkdir(parents=True)
             for source in (ROOT / folder).glob(pattern):
+                if folder == "results" and source.name not in README:
+                    continue
                 shutil.copyfile(source, dest / source.name)
 
     def run_script(self, script, *args, settings=None):
@@ -53,13 +60,52 @@ class ReproductionTests(unittest.TestCase):
     def test_consolidated_table_matches_readme(self):
         result = self.run_script("consolidate_results.py")
         self.assertEqual(result.returncode, 0, result.stderr)
-        table = (ROOT / "README.md").read_text().split("## Results Summary\n\n")[1].split("\n\n")[0]
+        table = README.split("## Results Summary\n\n")[1].split("\n\n")[0]
         self.assertIn(table, result.stdout)
         report = self.report("consolidated_summary.json")
         self.assertEqual(
             {p: stats["total_queries"] for p, stats in report["combined"].items()},
             {"duckdb_local": 672, "duckdb_r2": 672, "bigquery": 208, "athena": 212},
         )
+
+    def test_cloud_runners_save_to_the_analysis_directory(self):
+        published = next((self.repo / "results").glob("wide_scan_bigquery_*.csv"))
+        os.utime(published, (1, 1))
+        with patch.object(sys, "path", [str(self.repo / "scripts"), *sys.path]), patch.dict(
+            sys.modules, {"boto3": None, "google.cloud": None}
+        ):
+            import run_cloud_benchmark as cloud
+            import run_wide_scan_benchmark as wide
+
+            self.assertEqual(cloud.RESULTS_DIR, self.repo / "results")
+            self.assertEqual(wide.RESULTS_DIR, cloud.RESULTS_DIR)
+            row = wide.BenchmarkResult("bigquery", "Q43", "wide_scan", 1, False, 321)
+            saved = wide.save_results([row], "bigquery")
+            self.assertEqual(saved.parent, cloud.RESULTS_DIR)
+
+        result = self.run_script("consolidate_results.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.report("consolidated_summary.json")
+        self.assertEqual(report["original"]["bigquery_wide"]["warm_median"], 321)
+        self.assertEqual(report["combined"]["bigquery"]["total_queries"], 169)
+
+    def test_consolidation_keeps_wide_scans_from_the_old_directory(self):
+        run_dir = self.repo / "scripts" / "results"
+        run_dir.mkdir()
+        published = next((self.repo / "results").glob("wide_scan_athena_*.csv"))
+        os.utime(published, (1, 1))
+        latest = run_dir / "wide_scan_athena_20260128_140000.csv"
+        latest.write_text("platform,query_id,is_cold_start,latency_ms\nathena,Q43,False,123\n")
+        older = run_dir / "wide_scan_bigquery_20260120_080000.csv"
+        older.write_text("platform,query_id,is_cold_start,latency_ms\nbigquery,Q43,False,456\n")
+        os.utime(older, (1, 1))
+
+        result = self.run_script("consolidate_results.py")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.report("consolidated_summary.json")
+        self.assertEqual(report["original"]["athena_wide"]["warm_median"], 123)
+        self.assertEqual(report["combined"]["athena"]["total_queries"], 169)
+        self.assertEqual(report["combined"]["bigquery"]["total_queries"], 208)
 
     def test_help_without_r2_settings(self):
         for script in (R2, WIDE):
@@ -74,12 +120,17 @@ class ReproductionTests(unittest.TestCase):
         self.assertIn("pip install duckdb", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_complete_r2_settings_reach_the_duckdb_check(self):
+        result = self.run_script(WIDE, "--backend", "r2", settings=R2_SETTINGS)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("pip install duckdb", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_incomplete_settings_stop_before_a_run(self):
-        names = ("R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET")
         for command in ((R2,), (WIDE, "--backend", "r2"), (WIDE, "--backend", "both")):
-            for missing in names:
+            for missing in R2_SETTINGS:
                 with self.subTest(command=command, missing=missing):
-                    settings = {key: "placeholder" if key != missing else "" for key in names}
+                    settings = {**R2_SETTINGS, missing: ""}
                     result = self.run_script(*command, settings=settings)
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn(missing, result.stderr)

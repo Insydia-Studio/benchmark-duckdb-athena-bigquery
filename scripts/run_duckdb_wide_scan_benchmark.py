@@ -172,8 +172,6 @@ def create_connection(
     use_r2: bool = False,
 ) -> duckdb.DuckDBPyConnection:
     """Create a DuckDB connection with optional R2 configuration."""
-    if use_r2:
-        r2_config.validate()
     import duckdb
 
     conn = duckdb.connect(":memory:")
