@@ -319,16 +319,16 @@ def analyze_cost(results: dict[str, list[QueryResult]]) -> dict:
     costs = {}
 
     for platform, platform_results in results.items():
-        # Filter valid results
+        # Include throttled runs here: they still executed and incurred charges.
         if platform in ["duckdb_local", "duckdb_r2"]:
             valid = [
                 r for r in platform_results
-                if not r.error and not is_throttled_row(r) and r.config == "small"
+                if not r.error and r.config == "small"
             ]
         else:
             valid = [
                 r for r in platform_results
-                if not r.error and not is_throttled_row(r)
+                if not r.error
             ]
 
         if not valid:

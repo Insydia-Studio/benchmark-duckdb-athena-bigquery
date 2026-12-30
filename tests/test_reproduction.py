@@ -153,26 +153,66 @@ class ReproductionTests(unittest.TestCase):
         core_csv.write_text(
             header
             + "ceta_api,Q01,scan,1,False,500.0,350.0,150.0,200.0,50.0,250.0,1,0,0.0,0,0,100,10,0.01,settled,parquet,,2026-12-30T16:12:00Z\n"
-            + "ceta_api,Q01,scan,2,False,12500.0,12350.0,150.0,200.0,50.0,250.0,2,1,12000.0,0,0,100,10,0.01,settled,parquet,,2026-12-30T16:12:15Z\n"
+            + "ceta_api,Q01,scan,2,False,12500.0,12350.0,150.0,200.0,50.0,250.0,2,1,12000.0,0,0,100,10,0.05,settled,parquet,,2026-12-30T16:12:15Z\n"
+            + "ceta_api,Q02,scan,1,False,15500.0,15350.0,150.0,200.0,50.0,250.0,2,1,15000.0,0,0,100,10,,pending,parquet,,2026-12-30T16:12:35Z\n"
         )
         wide_csv.write_text(
             header
-            + "ceta_api,Q43,wide_scan,1,False,500.0,350.0,150.0,200.0,50.0,250.0,1,0,0.0,0,0,100,10,0.01,settled,parquet,,2026-12-30T16:36:00Z\n"
+            + "ceta_api,Q43,wide_scan,1,False,500.0,350.0,150.0,200.0,50.0,250.0,1,0,0.0,0,0,100,10,0.06,settled,parquet,,2026-12-30T16:36:00Z\n"
         )
 
         core_res = self.run_script("analyze_all_results.py")
         self.assertEqual(core_res.returncode, 0, core_res.stderr)
         core_report = self.report("analysis_summary.json")
+        # Throttled runs are excluded from latency stats, but still count toward settled and unsettled costs.
+        self.assertEqual(core_report["platforms"]["ceta_api"]["total_queries"], 3)
         self.assertEqual(core_report["platforms"]["ceta_api"]["warm_stats"]["median"], 500.0)
-        self.assertEqual(core_report["platforms"]["ceta_api"]["throttled_runs"], 1)
-        self.assertIn("throttled run(s)", core_res.stdout)
+        self.assertEqual(core_report["platforms"]["ceta_api"]["throttled_runs"], 2)
+        self.assertEqual(core_report["costs"]["ceta_api"]["total_cost"], 0.06)
+        self.assertEqual(core_report["costs"]["ceta_api"]["avg_cost_per_query"], 0.03)
+        self.assertEqual(core_report["costs"]["ceta_api"]["settled_cost_queries"], 2)
+        self.assertEqual(core_report["costs"]["ceta_api"]["unsettled_cost_queries"], 1)
+        self.assertEqual(core_report["costs"]["ceta_api"]["query_costs"], {"Q01": 0.03})
+        self.assertEqual(core_report["hosted_timing_breakdown"]["core"]["settled_cost_queries"], 2)
+        self.assertEqual(core_report["hosted_timing_breakdown"]["core"]["unsettled_cost_queries"], 1)
+        self.assertEqual(core_report["hosted_timing_breakdown"]["core"]["avg_settled_cost"], 0.03)
+        self.assertIn(
+            "| Ceta Research API | $0.0300 | N/A | Hosted compute (settled API cost) |",
+            core_report["tables"]["cost_comparison"],
+        )
+        self.assertIn(
+            "| Core (Q01-Q42) | 3 / 3 | 500 ms | 350 ms | 200 ms | 50 ms + 150 ms | $0.0300 |",
+            core_report["tables"]["hosted_timing_breakdown"],
+        )
+        self.assertIn("1/3 successful runs pending cost settlement", core_res.stdout)
+        self.assertIn("excluded 2 post-submission HTTP 429 throttled run(s)", core_res.stdout)
 
         cons_res = self.run_script("consolidate_results.py")
         self.assertEqual(cons_res.returncode, 0, cons_res.stderr)
         cons_report = self.report("consolidated_summary.json")
+        # Core stats in consolidated report match analyze_all_results.py.
+        self.assertEqual(cons_report["original"]["ceta_api_original"]["total_cost"], 0.06)
+        self.assertEqual(cons_report["original"]["ceta_api_original"]["avg_cost"], 0.03)
+        self.assertEqual(cons_report["original"]["ceta_api_original"]["settled_cost_queries"], 2)
+        self.assertEqual(cons_report["original"]["ceta_api_original"]["unsettled_cost_queries"], 1)
+        self.assertEqual(cons_report["combined"]["ceta_api"]["total_queries"], 4)
         self.assertEqual(cons_report["combined"]["ceta_api"]["warm_median"], 500.0)
-        self.assertEqual(cons_report["combined"]["ceta_api"]["throttled_runs"], 1)
-        self.assertIn("Throttled runs: 1", cons_res.stdout)
+        self.assertEqual(cons_report["combined"]["ceta_api"]["throttled_runs"], 2)
+        self.assertEqual(cons_report["combined"]["ceta_api"]["total_cost"], 0.12)
+        self.assertEqual(cons_report["combined"]["ceta_api"]["avg_cost"], 0.04)
+        self.assertEqual(cons_report["combined"]["ceta_api"]["settled_cost_queries"], 3)
+        self.assertEqual(cons_report["combined"]["ceta_api"]["unsettled_cost_queries"], 1)
+        self.assertIn(
+            "| Core (Q01-Q42) | 3 / 3 | 500 ms | 350 ms | 200 ms | 50 ms + 150 ms | $0.0300 |",
+            cons_report["tables"]["hosted_timing_breakdown"],
+        )
+        self.assertIn(
+            "| Combined (Q01-Q57) | 4 / 4 | 500 ms | 350 ms | 200 ms | 50 ms + 150 ms | $0.0400 |",
+            cons_report["tables"]["hosted_timing_breakdown"],
+        )
+        self.assertIn("| Ceta Research API | $0.0400 | 500 ms | - |", cons_res.stdout)
+        self.assertIn("Unsettled costs: 1/4", cons_res.stdout)
+        self.assertIn("Throttled runs: 2", cons_res.stdout)
 
     def test_cloud_runners_save_to_the_analysis_directory(self):
         published = next((self.repo / "results").glob("wide_scan_bigquery_*.csv"))
