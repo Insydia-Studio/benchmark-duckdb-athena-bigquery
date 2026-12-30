@@ -25,19 +25,21 @@ A benchmark of analytical query performance across DuckDB (local SSD and Cloudfl
 - `scripts/run_duckdb_local_benchmark.py`, `run_duckdb_r2_benchmark.py`, `run_duckdb_wide_scan_benchmark.py`: DuckDB runners.
 - `scripts/run_wide_scan_benchmark.py`: wide scan runner for all platforms.
 - `scripts/analyze_all_results.py`, `consolidate_results.py`: turn result CSVs into summary JSON and Markdown tables.
+- `scripts/result_files.py` defines the published inputs and report paths. `scripts/r2_config.py` checks the R2 settings for both DuckDB runners that use R2.
+- `tests/test_reproduction.py` checks the reports, cloud output paths and command line behavior offline.
 - `scripts/setup_athena.sql`, `setup_bigquery.sql`: one-time table DDL, run by hand in each console.
 - `results/`: the 8 published result CSVs. Treat them as data, not code.
 
 ## Setup from a fresh clone
 
-No file pins a Python version; these steps were checked with Python 3.11. There is no requirements file; these are the third-party imports:
+The reports and tests need only the Python standard library. See [Reproduce the results](README.md#reproduce-the-results) for both commands. For the benchmark runners, these setup steps were checked with Python 3.11.
 
 ```bash
 python3.11 -m venv .venv
 .venv/bin/pip install duckdb google-cloud-bigquery boto3
 ```
 
-- `duckdb` is a hard import in the DuckDB runners. `boto3` and `google-cloud-bigquery` are imported only when a cloud platform runs.
+- The local DuckDB runner imports `duckdb` at startup. The DuckDB R2 and wide scan runners can print help without DuckDB or credentials. Cloud queries need `boto3` for Athena or `google-cloud-bigquery` for BigQuery.
 - Every real run needs credentials or data (not run here):
   - BigQuery: `GOOGLE_APPLICATION_CREDENTIALS` and `GCP_PROJECT`.
   - Athena: AWS credentials in the environment.
@@ -46,19 +48,17 @@ python3.11 -m venv .venv
 
 ## Tests and CI gates
 
-There are no tests and no CI. The only checks that run without credentials:
+This repository has no CI. Run the offline suite by hand from the repository root with `python3 -m unittest discover -s tests`. The following additional checks need no credentials.
 
 ```bash
 .venv/bin/python -m py_compile scripts/*.py
 .venv/bin/python scripts/run_cloud_benchmark.py --help
 .venv/bin/python scripts/run_duckdb_local_benchmark.py --help
+.venv/bin/python scripts/run_duckdb_r2_benchmark.py --help
 .venv/bin/python scripts/run_duckdb_wide_scan_benchmark.py --help
 .venv/bin/python scripts/run_wide_scan_benchmark.py --help
 .venv/bin/python scripts/queries_wide_scan.py
 ```
-
-- `run_duckdb_r2_benchmark.py --help` exits 1 unless the four R2 variables are set, because the check runs at import. Dummy values are enough for `--help`:
-  `R2_ENDPOINT=x R2_ACCESS_KEY_ID=x R2_SECRET_ACCESS_KEY=x R2_BUCKET=x .venv/bin/python scripts/run_duckdb_r2_benchmark.py --help`
 
 ## How changes ship
 
@@ -68,11 +68,7 @@ Nothing builds or deploys. A merge to `main` publishes the scripts and the CSVs 
 
 - The scripts carry default cloud project, bucket and local data path values; R2 has none. Pass your own through the env vars and flags above.
 - Athena database, workgroup, output location and region are module constants in `run_cloud_benchmark.py` and `run_wide_scan_benchmark.py`, with no flag or env var. `run_wide_scan_benchmark.py` also hard-codes its DuckDB data path (`DUCKDB_LOCAL_DATA`).
-- Output locations differ by script:
-  - `run_cloud_benchmark.py` and `run_wide_scan_benchmark.py` write to `scripts/results/`. `run_wide_scan_benchmark.py` creates that folder on import, even for `--help`.
-  - The DuckDB runners write to `results/` relative to the working directory (`--output-dir` overrides).
-- `analyze_all_results.py` and `consolidate_results.py` read hard-coded CSV names (and, in `consolidate_results.py`, the newest `wide_scan_*` CSVs) from `scripts/results/`, not the repo-root `results/`. They write to `scripts/content/`, which `.gitignore` excludes.
+- `run_cloud_benchmark.py` and `run_wide_scan_benchmark.py` default to the repository's `results/` folder. The DuckDB runners default to `results/` relative to the working directory. All runners except `run_wide_scan_benchmark.py` accept `--output-dir`.
+- Both analysis scripts read the published core CSVs in the repository's `results/` folder and write to the ignored `scripts/content/` folder. See [Reproduce the results](README.md#reproduce-the-results) for how consolidation selects cloud wide scans across both results folders.
 - `run_wide_scan_benchmark.py --platforms all` runs bigquery, athena and duckdb_local only. Name `duckdb_r2` explicitly.
 - `run_cloud_benchmark.py --queries` defaults to `Q01` only.
-- `README.md` Structure tree is stale: it omits `run_duckdb_wide_scan_benchmark.py` and the two `wide_scan_duckdb_*` CSVs.
-- `README.md` Prerequisites lists `pandas`, which no script imports.

@@ -30,27 +30,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-import duckdb
+import r2_config
 
 # ============================================================================
 # R2 CONFIGURATION
 # ============================================================================
 
-R2_BUCKET = os.environ.get("R2_BUCKET", "")
-R2_ENDPOINT = os.environ.get("R2_ENDPOINT", "")
-R2_ACCESS_KEY = os.environ.get("R2_ACCESS_KEY_ID", "")
-R2_SECRET_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "")
-R2_BASE_PATH = f"s3://{R2_BUCKET}/data_source=fmp"
-
-# Validate R2 settings
-if not R2_ENDPOINT or not R2_ACCESS_KEY or not R2_SECRET_KEY or not R2_BUCKET:
-    import sys
-    print("ERROR: R2 settings not set. Please set environment variables:")
-    print("  export R2_ENDPOINT=<your-r2-endpoint>")
-    print("  export R2_ACCESS_KEY_ID=<your-access-key>")
-    print("  export R2_SECRET_ACCESS_KEY=<your-secret-key>")
-    print("  export R2_BUCKET=<your-bucket>")
-    sys.exit(1)
+R2_BASE_PATH = f"s3://{r2_config.BUCKET}/data_source=fmp"
 
 # R2 Storage pricing (for cost calculation)
 # R2 egress is FREE, but storage is $0.015/GB/month
@@ -558,6 +544,8 @@ def _parse_size_to_mb(size_str: str) -> int:
 
 def create_connection(threads: int, memory: str, disk: str, temp_dir: str):
     """Create DuckDB connection configured for R2 with profiling."""
+    import duckdb
+
     conn = duckdb.connect(":memory:")
 
     # Resource limits
@@ -568,9 +556,9 @@ def create_connection(threads: int, memory: str, disk: str, temp_dir: str):
 
     # R2 configuration
     conn.execute("INSTALL httpfs; LOAD httpfs;")
-    conn.execute(f"SET s3_endpoint = '{R2_ENDPOINT}';")
-    conn.execute(f"SET s3_access_key_id = '{R2_ACCESS_KEY}';")
-    conn.execute(f"SET s3_secret_access_key = '{R2_SECRET_KEY}';")
+    conn.execute(f"SET s3_endpoint = '{r2_config.ENDPOINT}';")
+    conn.execute(f"SET s3_access_key_id = '{r2_config.ACCESS_KEY_ID}';")
+    conn.execute(f"SET s3_secret_access_key = '{r2_config.SECRET_ACCESS_KEY}';")
     conn.execute("SET s3_region = 'auto';")
     conn.execute("SET s3_url_style = 'path';")
 
@@ -705,6 +693,7 @@ def main():
     parser.add_argument("--track-cold-start", action="store_true", help="Track cold start")
     parser.add_argument("--output-dir", type=Path, default=Path("results"))
     args = parser.parse_args()
+    r2_config.check_cli(parser)
 
     # Parse queries
     if args.queries:
@@ -723,7 +712,7 @@ def main():
     print("=" * 60)
     print("DuckDB R2 BENCHMARK - Full Profiling")
     print("=" * 60)
-    print(f"R2 Bucket: {R2_BUCKET}")
+    print(f"R2 Bucket: {r2_config.BUCKET}")
     print(f"Queries: {len(queries_to_run)} ({', '.join(list(queries_to_run.keys())[:5])}...)")
     print(f"Configs: {[c['name'] for c in configs]}")
     print(f"Runs: {args.runs} (+ {args.warmup} warmup)")
